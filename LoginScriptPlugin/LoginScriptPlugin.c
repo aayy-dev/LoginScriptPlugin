@@ -6,7 +6,8 @@
 //  Copyright (c) 2014 Göteborgs universitet. All rights reserved.
 //
 //  Modified in 2026: VerifyScript() also accepts scripts on the Data volume
-//  (macOS 10.15 and later). See README.md.
+//  (macOS 10.15 and later). Scripts have a time limit, and a login is refused
+//  if the home folder is still a locked placeholder. See README.md.
 //
 
 #include <Security/AuthorizationPlugin.h>
@@ -22,6 +23,9 @@
 #include <assert.h>
 #include <glob.h>
 #include <sys/wait.h>
+#include <sys/event.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/errno.h>
 #include <sys/stat.h>
 #include <sys/param.h>
@@ -40,6 +44,10 @@
 
 
 static const char *kLoginScriptDir = "/Library/Application Support/LoginScriptPlugin";
+
+/// Longest time a single script may take, in seconds. This is a safety net
+/// for a script that hangs, so it has to be longer than any script's own limit.
+static const time_t kScriptTimeLimit = 960;
 
 
 
@@ -261,13 +269,13 @@ static bool VerifyScript(const char *path, aslclient logClient)
     // Reject if we can't stat the root.
     if (lstat("/", &rootInfo)) {
         asl_log(logClient, NULL, ASL_LEVEL_WARNING, "Can't stat /");
-        pathOK = false;
+        return false;
     }
     
     // Reject if we can't stat the path.
     if (lstat(path, &info)) {
         asl_log(logClient, NULL, ASL_LEVEL_WARNING, "Can't stat %s", path);
-        pathOK = false;
+        return false;
     }
     
     // Reject if path isn't on boot volume. Since macOS 10.15 the boot volume
@@ -335,6 +343,83 @@ static bool VerifyScript(const char *path, aslclient logClient)
     }
 }
 
+/// Wait for a script to finish, but not longer than kScriptTimeLimit.
+///
+/// Returns as soon as the script exits. If it runs out of time, the script and
+/// everything it started are killed.
+///
+/// @return true if the script exited by itself and status is valid.
+static bool WaitForScript(pid_t pid, int *status, const char *path, aslclient logClient)
+{
+    struct timespec now, deadline;
+    struct timespec left;
+    struct kevent event;
+    bool timedOut = false;
+    pid_t result;
+    int queue;
+    
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += kScriptTimeLimit;
+    
+    queue = kqueue();
+    if (queue != -1) {
+        // If the script is already gone this fails, and waitpid won't block.
+        EV_SET(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(queue, &event, 1, NULL, 0, NULL) == 0) {
+            for (;;) {
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                left.tv_sec = deadline.tv_sec - now.tv_sec;
+                left.tv_nsec = 0;
+                if (left.tv_sec <= 0) {
+                    timedOut = true;
+                    break;
+                }
+                int count = kevent(queue, NULL, 0, &event, 1, &left);
+                if (count > 0 || (count == -1 && errno != EINTR)) {
+                    break;
+                }
+            }
+        }
+        close(queue);
+    }
+    
+    if (timedOut) {
+        asl_log(logClient, NULL, ASL_LEVEL_ERR,
+                "%s didn't finish in %ld seconds, killing it", path, (long)kScriptTimeLimit);
+        // The script leads its own process group, see ExecuteScript.
+        killpg(pid, SIGKILL);
+        kill(pid, SIGKILL);
+    }
+    
+    do {
+        result = waitpid(pid, status, 0);
+    } while (result == -1 && errno == EINTR);
+    
+    if (result != pid) {
+        asl_log(logClient, NULL, ASL_LEVEL_ERR,
+                "Received errno %d while waiting for %s", errno, path);
+        return false;
+    }
+    return !timedOut;
+}
+
+/// Check if home is only the locked placeholder for a drive that isn't mounted.
+///
+/// README.md recommends to make the mount point a folder that is owned by root
+/// and has the immutable flag. No real home folder looks like that, and as soon
+/// as the drive is mounted its own top folder is seen instead. This is what
+/// decides if it's safe to go on when a script failed or didn't run at all, and
+/// it never affects accounts with a normal home folder.
+static bool HomeIsLockedPlaceholder(const char *home)
+{
+    struct stat info;
+    
+    return lstat(home, &info) == 0
+        && S_ISDIR(info.st_mode)
+        && info.st_uid == 0
+        && (info.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0;
+}
+
 /// Execute the script at path as uid/gid.
 ///
 /// Fail authorization if the script exits with EX_NOPERM, otherwise proceed.
@@ -347,7 +432,7 @@ static AuthorizationResult ExecuteScript(const char *path,
 {
     AuthorizationResult result;
     pid_t childPid;
-    int childStatus;
+    int childStatus = 0;
     long maxfd;
     long fd;
     char uidStr[3 * sizeof(uid_t) + 1];
@@ -371,19 +456,24 @@ static AuthorizationResult ExecuteScript(const char *path,
         asl_log(logClient, NULL, ASL_LEVEL_WARNING,
                 "Fork failed with errno %d", errno);
     } else if (childPid == 0) {
-        // Child.
+        // Child. Lead a process group, so that a timeout reaches everything.
+        setpgid(0, 0);
+        // Scripts may rely on signals, so don't pass on what the host blocks.
+        sigset_t noSignals;
+        sigemptyset(&noSignals);
+        sigprocmask(SIG_SETMASK, &noSignals, NULL);
 #warning REVIEW: User commands still run in root's session.
         if (context == kRunAsUser) {
             if (setgid(gid) || setuid(uid)) {
                 asl_log(logClient, NULL, ASL_LEVEL_ERR,
                         "setgid/setuid failed, aborting execution of %s", path);
-                exit(EX_NOPERM);
+                _exit(EX_NOPERM);
             }
         }
         
         // Mark any stray file descriptors for closing.
         maxfd = sysconf(_SC_OPEN_MAX);
-        if (maxfd < 0) {
+        if (maxfd < 0 || maxfd > OPEN_MAX) {
             maxfd = OPEN_MAX;
         }
         for (fd = STDERR_FILENO + 1; fd < maxfd; fd++) {
@@ -392,7 +482,7 @@ static AuthorizationResult ExecuteScript(const char *path,
                 if (errno != EBADF) {
                     asl_log(logClient, NULL, ASL_LEVEL_ERR,
                             "Marking file descriptor %ld for closing failed with errno %d", fd, errno);
-                    exit(EX_NOPERM);
+                    _exit(EX_OSERR);
                 }
             }
         }
@@ -410,15 +500,16 @@ static AuthorizationResult ExecuteScript(const char *path,
         // The following only executes if execl() fails.
         asl_log(logClient, NULL, ASL_LEVEL_ERR,
                 "Executing %s failed with errno %d", path, errno);
-        exit(EX_NOPERM);
+        // Not EX_NOPERM: a broken script mustn't lock out every account.
+        _exit(EX_OSERR);
         
     } else {
         // Parent.
         asl_log(logClient, NULL, ASL_LEVEL_DEBUG,
                 "Waiting for child with pid %d", childPid);
-        if (waitpid(childPid, &childStatus, 0) != childPid) {
-            asl_log(logClient, NULL, ASL_LEVEL_DEBUG,
-                    "Received errno %d while waiting for child", errno);
+        setpgid(childPid, childPid);
+        if (! WaitForScript(childPid, &childStatus, path, logClient)) {
+            return result;
         }
         if (WIFSIGNALED(childStatus)) {
             asl_log(logClient, NULL, ASL_LEVEL_WARNING,
@@ -508,6 +599,16 @@ static OSStatus MechanismInvoke(AuthorizationMechanismRef inMechanism)
         }
         globfree(&g);
         
+        // Whatever happened to the scripts, never let macOS set up a home
+        // folder on the internal disk in place of a drive that isn't mounted.
+        if (mechanism->fPhase == kRunBeforeHomedirMount
+            && result == kAuthorizationResultAllow
+            && HomeIsLockedPlaceholder(home)) {
+            asl_log(mechanism->fPlugin->fLogClient, NULL, ASL_LEVEL_ERR,
+                    "%s is a locked placeholder and its drive isn't mounted, refusing login", home);
+            result = kAuthorizationResultDeny;
+        }
+        
     }
     
     if ((err = mechanism->fPlugin->fCallbacks->SetResult(mechanism->fEngine, result)) != errAuthorizationSuccess) {
@@ -517,7 +618,8 @@ static OSStatus MechanismInvoke(AuthorizationMechanismRef inMechanism)
     
     asl_log(mechanism->fPlugin->fLogClient, NULL, ASL_LEVEL_DEBUG, "LoginScriptPlugin:MechanismInvoke: result=%d", result);
     
-    return result;
+    // The decision went to SetResult, this only says if the call itself worked.
+    return err;
 }
 
 /// Called by the system to deactivate the mechanism, in the traditional

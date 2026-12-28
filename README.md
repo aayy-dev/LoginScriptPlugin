@@ -2,7 +2,7 @@
 
 **Run your own scripts as part of the Mac login itself, before macOS opens the user's home folder. Works with automatic login too.**
 
-> **Status: still works on macOS 27 (October 2026).** The original project was last updated in 2018 and says it was "tested on 10.9". This fork rebuilt it natively for Apple silicon and tested it on macOS 27.0 on an M1 Mac mini, 13 major macOS releases later. The only code change is one small defensive patch. See [What was tested on macOS 27](#what-was-tested-on-macos-27).
+> **Status: still works on macOS 27 (October 2026).** The original project was last updated in 2018 and says it was "tested on 10.9". This fork rebuilt it natively for Apple silicon and tested it on macOS 27.0 on an M1 Mac mini, 13 major macOS releases later. It has since been hardened for the cases where something goes wrong. See [What was tested on macOS 27](#what-was-tested-on-macos-27).
 
 LoginScriptPlugin was written in 2014 by Per Olofsson at the University of Gothenburg ([original repository][upstream]), based on Apple's [Technical Note TN2228, "Running At Login"][tn2228]. It hooks into the macOS login process, so your scripts run before any login items, LaunchAgents or apps start. That avoids race conditions that other login-time tricks can't avoid, and it works the same for typed and automatic logins.
 
@@ -120,8 +120,11 @@ Apple's TN2228 describes this approach. To run before the home folder is mounted
 The included script, [`examples/premount-root-wait-for-home.sh`](examples/premount-root-wait-for-home.sh), runs at the `premount-root` step:
 
 1. It reads `/etc/fstab` to see whether the home folder that's logging in is on a drive that fstab mounts. If it isn't, for example an admin account on the internal disk, the login carries on immediately.
-2. If it is, the script checks once a second until the drive is mounted, then lets the login carry on. Only then does macOS open the home folder, so it always finds the real one.
-3. If the drive still hasn't appeared after 90 seconds (it's unplugged or broken), the script refuses the login rather than letting macOS build an empty profile. The Mac stays at the login window, and other accounts can still log in.
+2. If it is, the script checks ten times a second and lets the login carry on the moment the drive is mounted. Only then does macOS open the home folder, so it always finds the real one.
+3. If macOS sees the drive but doesn't mount it, or mounts it in the wrong place, the script mounts it where it belongs.
+4. If the drive can't be used, the script refuses the login rather than letting macOS build an empty profile. The Mac stays at the login window, and other accounts can still log in. It gives up after 60 seconds if the drive never shows up (10 seconds if the Mac has been on for a while), 5 seconds if another drive is in its place or if the drive is read-only (a damaged drive often is), and 3 minutes if the drive is there but doesn't get mounted. If macOS is still checking the drive after a power cut, it waits for that, up to 15 minutes.
+
+The plugin has its own safety net for the case that the script crashes, hangs or is missing: if the home folder is still the locked placeholder from [setup step 1](#step-1-make-the-drive-mount-by-itself-at-startup), it refuses the login. If the drive is mounted, a broken script doesn't stop you from logging in.
 
 Here's a real boot on the test Mac with the plugin installed (user name changed):
 
@@ -320,7 +323,7 @@ Then run the device check from [What's actually going on](#whats-actually-going-
 
 ## Undo and emergency recovery
 
-**If a login is refused,** look at `/var/log/wait-for-home.log`. A `not mounted after 90s` line means the drive didn't mount. Fix the drive and restart. Accounts with home folders on the internal disk can still log in.
+**If a login is refused,** look at `/var/log/wait-for-home.log`. A `refused login` line says what was wrong with the drive. Fix the drive and restart. Accounts with home folders on the internal disk can still log in.
 
 **To switch the plugin off from SSH,** use either of these, then restart:
 
@@ -328,9 +331,11 @@ Then run the device check from [What's actually going on](#whats-actually-going-
 sudo bash "Installer Resources/Scripts/configureplugin.sh" disable
 # or restore the exact rules from before step 5:
 sudo sh -c 'security authorizationdb write system.login.console < /var/root/system.login.console.orig.plist'
+# then, if you installed the startup check, tell it to leave the step off:
+echo off | sudo tee "/Library/Application Support/LoginScriptPlugin/tools/last-seen"
 ```
 
-**The quickest switch-off** is to move the scripts out of the folder. With no scripts to run, the plugin does nothing and every login goes ahead. The plugin looks for scripts on every login, so this takes effect at the next login, without a restart.
+**The quickest switch-off** is to move the scripts out of the folder. With no scripts to run, every login goes ahead, except for an account whose drive isn't mounted. The plugin looks for scripts on every login, so this takes effect at the next login, without a restart.
 
 ```bash
 sudo mkdir -p /var/root/LoginScriptPlugin-disabled
@@ -350,13 +355,32 @@ sudo shutdown -r now
 
 ## After macOS updates
 
-"During some macOS upgrades and updates, the list of login mechanisms in the authorization database gets reset to its default state" ([Elliot Jordan][authdb-reset]). After every macOS update, check that the plugin is still enabled. This should print `4`:
+"During some macOS upgrades and updates, the list of login mechanisms in the authorization database gets reset to its default state" ([Elliot Jordan][authdb-reset]). After every macOS update, check that the plugin is still enabled. This should print `4`, or `1` if you only enabled the `premount-root` step:
 
 ```bash
 security authorizationdb read system.login.console 2>/dev/null | grep -c LoginScriptPlugin
 ```
 
 If it prints `0`, run `sudo bash "Installer Resources/Scripts/configureplugin.sh" enable` again and restart. Keep this repository, or at least `configureplugin.sh`, somewhere on the Mac. It's also worth checking that `defaults read /Library/Preferences/SystemConfiguration/autodiskmount` still shows `AutomountDisksWithoutUserLogin = 1`.
+
+To have this checked at every startup, install [`tools/check-login-step.sh`](tools/check-login-step.sh), which also explains what it does:
+
+```bash
+sudo mkdir -p "/Library/Application Support/LoginScriptPlugin/tools"
+sudo install -o root -g wheel -m 755 tools/check-login-step.sh "Installer Resources/Scripts/configureplugin.sh" "/Library/Application Support/LoginScriptPlugin/tools/"
+sudo install -o root -g wheel -m 644 tools/local.LoginScriptPlugin.check.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/local.LoginScriptPlugin.check.plist
+```
+
+If an update resets `/etc/fstab`, the wait script can still find the drive if you put a copy of its fstab line in `/Library/Application Support/LoginScriptPlugin/homes.conf`.
+
+**A macOS update can skip the plugin even if it's still enabled.** While macOS is finishing an update, it uses its own original login steps on purpose ([Apple's source](https://github.com/apple-oss-distributions/Security/blob/main/OSX/authd/engine.m), look for `_in_system_update`), and it may log in the user who started the update. So before an update: turn automatic login off, log out the user with the external home folder, and start the update from an account whose home folder is on the internal disk. Afterward, check that the drive is mounted and that `/var/db/.AppleUpgrade` is gone, and restart once more. (Read in Apple's code, not tested in a real update.)
+
+**If you remove the login step by hand,** use `configureplugin.sh disable`. It also tells the startup check to leave it off. If you remove it in another way, for example by restoring a saved rule, tell the check yourself:
+
+```bash
+echo off | sudo tee "/Library/Application Support/LoginScriptPlugin/tools/last-seen"
+```
 
 
 ## Writing your own scripts
@@ -383,9 +407,9 @@ Rules and behaviour:
 - **Permissions.** Every script, its folder and every folder above it must be owned by root, must not be a symbolic link, and must not be writable by anyone other than root and the `wheel` or `admin` groups. Scripts must be executable and must be on the startup disk. A script that breaks these rules is skipped silently, and the login goes ahead.
 - **Exit codes.** Exit 0 to let the login carry on. Exit 77 (`EX_NOPERM`) to refuse it. Any other exit code also lets the login carry on.
 - **Order.** Scripts in the same phase run one after another, in alphabetical order. The first one that exits with 77 stops the rest.
-- **No time limit.** The plugin waits as long as a script runs, and the login waits with it. Always build your own timeout into anything that waits, as the example script does.
+- **The login waits for your script.** The plugin only steps in after 16 minutes and kills it. Always build your own, much shorter timeout into anything that waits, as the example script does.
 - **A minimal environment.** The session hasn't started yet, so `$HOME` and `$USER` aren't set and `$PATH` is very basic. Use full paths such as `/bin/sleep` and `/sbin/mount`.
-- **Logging.** The plugin logs through Apple's old ASL system, which is deprecated. This fork didn't check whether those messages still show up in the unified log on macOS 27, so have your scripts write their own log file.
+- **Logging.** The plugin logs through Apple's old ASL system, which is deprecated. On macOS 27.0 its messages did show up in the unified log (`Executing ...`, `... exited with status 0`), but that log is only kept for a while, so have your scripts write their own log file.
 
 
 ## What was tested on macOS 27
@@ -399,7 +423,7 @@ Test setup: M1 Mac mini, macOS 27.0 (build 26A428), Apple clang 21.0.0, an NVMe 
 - Automatic login runs through the same rule: `builtin:auto-login` (step 8 of 20), then the plugin (step 12), then `HomeDirMechanism:login` (step 14).
 - On cold boots, the wait script held the login for 1 to 2 seconds (`check 2` and `check 3`) until the SSD was mounted. The session then started entirely on the SSD, with no Apple Account or keychain prompts.
 - macOS loaded the plugin signed with an **Apple Development** certificate, using the hardened runtime and a secure timestamp. No Developer ID certificate was needed.
-- authd only used the changed login rule after a restart.
+- The changed login rule was used from the next restart on. authd reads it for each new login request, but a login window that's already waiting keeps the old one, so a restart is the simplest way.
 - `build.sh` (with `MIN_MACOS=13.0`) produces the same compiled code as the tested binary: identical `__text`, `__cstring` and `__const` sections and the same UUID.
 - `/` and `/System/Volumes/Data` report the same device number, so the original "is the script on the boot volume?" check already passes on macOS 27. The patch in this fork is a safety net for systems where they differ ([details](#what-this-fork-changes)).
 - Restarting the login window (`killall loginwindow`) doesn't trigger automatic login again.
@@ -409,6 +433,8 @@ Test setup: M1 Mac mini, macOS 27.0 (build 26A428), Apple clang 21.0.0, an NVMe 
 - Signing over SSH failed with `errSecInternalComponent` until the keychain was unlocked with `security unlock-keychain`.
 
 **Observed but not explained.** The `MCXMechanism:login` step took about 31 seconds on the first login after each cold boot, compared with 0.4 seconds later on. It doesn't break anything, but it makes an unattended login slower.
+
+**Tested outside a real login only.** The hardened plugin and wait script were run in a test program and with small disk images: script failures, a hanging script, a missing, wrong, misplaced or unmountable drive, and a simulated drive check. The numbers above are from the first version.
 
 **Inferred, not tested**
 
@@ -461,11 +487,14 @@ The Xcode project from 2018 targets OS X 10.7 and signs with the University of G
 Compared with the [original][upstream] (last commit April 2018):
 
 - **`LoginScriptPlugin/LoginScriptPlugin.c`:** the check that a script is on the startup disk also accepts the Data volume (`/System/Volumes/Data`). Since macOS 10.15 the startup disk has been split into a read-only System volume at `/` and a Data volume that holds `/Library`. The original check compared each script's device number with `/` only. On macOS 27 both volumes report the same device number, so the original check passes there anyway, and this change is a harmless safety net for systems where they differ. Scripts on external drives are still rejected.
+- **Also in `LoginScriptPlugin.c`:** a script that runs longer than 16 minutes is killed. A login is refused if the home folder is still a locked placeholder. A script that can't be started no longer locks out every account.
+- **`configureplugin.sh`:** `enable` can be limited to the steps you need, for example `enable premount-root`, and errors are reported.
+- **`tools/`:** the startup check described in [After macOS updates](#after-macos-updates).
 - **`build.sh`:** builds and signs the plugin with clang, without Xcode.
 - **`examples/premount-root-wait-for-home.sh`:** waits for an fstab-mounted home folder.
 - **This README**, which also keeps the original documentation in [Writing your own scripts](#writing-your-own-scripts).
 
-`configureplugin.sh`, the Xcode project and the installer resources haven't changed.
+The Xcode project and the other installer resources haven't changed.
 
 
 ## Credits and license

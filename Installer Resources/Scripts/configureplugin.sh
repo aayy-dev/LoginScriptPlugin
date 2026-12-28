@@ -123,13 +123,24 @@ function remove_plugin_from_mechanisms() {
     
     while mech=$(/usr/libexec/PlistBuddy -c "print :mechanisms:$i" "$plist" 2>/dev/null); do
         if [[ "${mech%%:*}" == "$PLUGIN" ]]; then
-            /usr/libexec/PlistBuddy -c "delete :mechanisms:$i" "$plist"
+            /usr/libexec/PlistBuddy -c "delete :mechanisms:$i" "$plist" || return 1
         else
             let i++
         fi
     done
     
     return 0
+}
+
+# The steps to enable, all of them unless some are named on the command line.
+declare -a steps=(premount-root premount-user postmount-root postmount-user)
+
+function wanted() {
+    local step
+    for step in "${steps[@]}"; do
+        [[ "$step" == "$1" ]] && return 0
+    done
+    return 1
 }
 
 # Insert a mechanism entry.
@@ -171,10 +182,18 @@ function add_plugin_to_mechanisms() {
     fi
     
     # Entries have to be inserted into the array in reverse order.
-    add_mech $((last_mech_offset)) "postmount-user" "$plist"
-    add_mech $((last_mech_offset)) "postmount-root" "$plist"
-    add_mech $((start_homedir)) "premount-user" "$plist"
-    add_mech $((start_homedir)) "premount-root" "$plist"
+    if wanted "postmount-user"; then
+        add_mech $((last_mech_offset)) "postmount-user" "$plist" || return 1
+    fi
+    if wanted "postmount-root"; then
+        add_mech $((last_mech_offset)) "postmount-root" "$plist" || return 1
+    fi
+    if wanted "premount-user"; then
+        add_mech $((start_homedir)) "premount-user" "$plist" || return 1
+    fi
+    if wanted "premount-root"; then
+        add_mech $((start_homedir)) "premount-root" "$plist" || return 1
+    fi
     
     return 0
 }
@@ -187,7 +206,8 @@ cleanup_tempfiles() {
 trap cleanup_tempfiles EXIT
 
 function usage() {
-    echo "Usage: $(basename "$0") [ enable | disable ]"
+    echo "Usage: $(basename "$0") [ enable [step ...] | disable ]"
+    echo "Steps: premount-root premount-user postmount-root postmount-user (default: all)"
 }
 
 function main() {
@@ -209,6 +229,19 @@ function main() {
             return $EX_USAGE
             ;;
     esac
+    
+    if [[ "$cmd" == "enable" && $# -gt 1 ]]; then
+        local known=" ${steps[*]} "
+        local step
+        for step in "${@:2}"; do
+            if [[ "$known" != *" $step "* ]]; then
+                echo "Unknown step: $step"
+                usage
+                return $EX_USAGE
+            fi
+        done
+        steps=("${@:2}")
+    fi
     
     # Make sure the plugin is installed before trying to enable it.
     if [[ "$cmd" == "enable" ]]; then
@@ -256,6 +289,17 @@ function main() {
         fi
     else
         echo "No change, $PLUGIN was already ${cmd}d"
+    fi
+    
+    # Tell check-login-step.sh, if it's installed, what was decided here.
+    # Otherwise a macOS update could make it undo a removal.
+    local tools="$SCRIPT_DIR/tools"
+    if [[ -f "$tools/check-login-step.sh" ]]; then
+        if [[ "$cmd" == "disable" ]]; then
+            echo "off" > "$tools/last-seen"
+        else
+            echo "$(/usr/bin/sw_vers -productVersion) $(/usr/bin/sw_vers -buildVersion)" > "$tools/last-seen"
+        fi || echo "Warning: couldn't write $tools/last-seen"
     fi
     
     if [[ "$cmd" == "enable" ]]; then
