@@ -434,7 +434,15 @@ Test setup: M1 Mac mini, macOS 27.0 (build 26A428), Apple clang 21.0.0, an NVMe 
 
 **Observed but not explained.** The `MCXMechanism:login` step took about 31 seconds on the first login after each cold boot, compared with 0.4 seconds later on. It doesn't break anything, but it makes an unattended login slower.
 
-**Tested outside a real login only.** The hardened plugin and wait script were run in a test program and with small disk images: script failures, a hanging script, a missing, wrong, misplaced or unmountable drive, and a simulated drive check. The numbers above are from the first version.
+**The hardened version in real logins** (December 2026, macOS 27.0)
+
+- Restart with automatic login: the drive was mounted just before macOS opened the home folder, and the login went on without a delay.
+- A start where the drive was slower: the script waited 5 seconds, then the login went on.
+- Log out and back in: the drive stayed mounted.
+- Start with the drive unplugged: the login was refused after 60 seconds. The login window appeared 6 seconds later and stayed there, and automatic login wasn't tried again. The locked placeholder was still empty and locked. Another account could log in at the screen and over SSH. Screen Sharing and RustDesk both showed the login window.
+- Next start with the drive plugged in again: normal automatic login.
+
+**The hardened version, tested outside a real login only.** Script failures, a hanging script, a wrong, read-only, misplaced or unmountable drive, and a simulated drive check were run in a test program and with small disk images. The other numbers above are from the first version.
 
 **Inferred, not tested**
 
