@@ -374,7 +374,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/local.LoginScriptPlugin.c
 
 If an update resets `/etc/fstab`, the wait script can still find the drive if you put a copy of its fstab line in `/Library/Application Support/LoginScriptPlugin/homes.conf`.
 
-**A macOS update can skip the plugin even if it's still enabled.** While macOS is finishing an update, it uses its own original login steps on purpose ([Apple's source](https://github.com/apple-oss-distributions/Security/blob/main/OSX/authd/engine.m), look for `_in_system_update`), and it may log in the user who started the update. So before an update: turn automatic login off, log out the user with the external home folder, and start the update from an account whose home folder is on the internal disk. Afterward, check that the drive is mounted and that `/var/db/.AppleUpgrade` is gone, and restart once more. (Read in Apple's code, not tested in a real update.)
+**A macOS update can skip the plugin even if it's still enabled.** While macOS is finishing an update, it uses its own original login steps on purpose ([Apple's source](https://github.com/apple-oss-distributions/Security/blob/main/OSX/authd/engine.m), look for `_in_system_update`), and it may log in the user who started the update. So before an update: turn automatic login off, log out the user with the external home folder, and start the update from an account whose home folder is on the internal disk. Afterward, check that the drive is mounted and that `/var/db/.AppleUpgrade` is gone, and restart once more. (Seen in the update from 27.0 to 27.3.1: on the first start `authd` logged `Original system.login.console from the plist used`. The update had been started from another account with automatic login off, so the external home folder wasn't touched. The plugin was still enabled afterward and ran again from the next restart on.)
 
 **If you remove the login step by hand,** use `configureplugin.sh disable`. It also tells the startup check to leave it off. If you remove it in another way, for example by restoring a saved rule, tell the check yourself:
 
@@ -441,6 +441,7 @@ Test setup: M1 Mac mini, macOS 27.0 (build 26A428), Apple clang 21.0.0, an NVMe 
 - Log out and back in: the drive stayed mounted.
 - Start with the drive unplugged: the login was refused after 60 seconds. The login window appeared 6 seconds later and stayed there, and automatic login wasn't tried again. The locked placeholder was still empty and locked. Another account could log in at the screen and over SSH. Screen Sharing and RustDesk both showed the login window.
 - Next start with the drive plugged in again: normal automatic login.
+- After the update to macOS 27.3.1 (build 26C91): the same build of the plugin ran with a typed login and with automatic login.
 
 **The hardened version, tested outside a real login only.** Script failures, a hanging script, a wrong, read-only, misplaced or unmountable drive, and a simulated drive check were run in a test program and with small disk images. The other numbers above are from the first version.
 
